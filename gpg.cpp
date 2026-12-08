@@ -32,14 +32,15 @@
 #include "util.hpp"
 #include "commands.hpp"
 #include <sstream>
+#include <regex>
 
 static std::string gpg_get_executable()
 {
-	std::string gpgbin = "gpg";
-	try {
-		gpgbin = get_git_config("gpg.program");
-	} catch (...) {
-	}
+	std::string gpgbin = "sq";
+	// try {
+	// 	gpgbin = get_git_config("gpg.program");
+	// } catch (...) {
+	// }
 	return gpgbin;
 }
 static std::string gpg_nth_column (const std::string& line, unsigned int col)
@@ -67,28 +68,37 @@ std::string gpg_get_uid (const std::string& fingerprint)
 	// gpg --batch --with-colons --fixed-list-mode --list-keys 0x7A399B2DB06D039020CD1CE1D0F3702D61489532
 	std::vector<std::string>	command;
 	command.push_back(gpg_get_executable());
-	command.push_back("--batch");
-	command.push_back("--with-colons");
-	command.push_back("--fixed-list-mode");
-	command.push_back("--list-keys");
-	command.push_back("0x" + fingerprint);
+	command.push_back("inspect");
+	command.push_back("--cert");
+	command.push_back(fingerprint);
 	std::stringstream		command_output;
-	if (!successful_exit(exec_command(command, command_output))) {
-		// This could happen if the keyring does not contain a public key with this fingerprint
-		return "";
-	}
+    if (!successful_exit(exec_command(command, command_output))) {
+        return "";
+    }
 
-	while (command_output.peek() != -1) {
-		std::string		line;
-		std::getline(command_output, line);
-		if (line.substr(0, 4) == "uid:") {
-			// uid:u::::1395975462::AB97D6E3E5D8789988CA55E5F77D9E7397D05229::John Smith <jsmith@example.com>:
-			// want the 9th column (counting from 0)
-			return gpg_nth_column(line, 9);
-		}
-	}
-	
-	return "";
+    std::string line;
+    while (std::getline(command_output, line)) {
+        // Ignore indentation before the field label.
+        const auto start = line.find_first_not_of(" \t");
+        if (start == std::string::npos ||
+            line.compare(start, 7, "UserID:") != 0) {
+            continue;
+        }
+
+        const auto value_start = line.find_first_not_of(" \t", start + 7);
+        if (value_start == std::string::npos) {
+            return "";
+        }
+
+        // Remove a possible CR from CRLF line endings.
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+
+        return line.substr(value_start);
+    }
+
+    return "";
 }
 
 // return a list of fingerprints of public keys matching the given search query (such as jsmith@example.com)
@@ -99,30 +109,30 @@ std::vector<std::string> gpg_lookup_key (const std::string& query)
 	// gpg --batch --with-colons --fingerprint --list-keys jsmith@example.com
 	std::vector<std::string>	command;
 	command.push_back(gpg_get_executable());
-	command.push_back("--batch");
-	command.push_back("--with-colons");
-	command.push_back("--fingerprint");
-	command.push_back("--list-keys");
+	command.push_back("cert");
+	command.push_back("list");
+	command.push_back("--");
 	command.push_back(query);
 	std::stringstream		command_output;
-	if (successful_exit(exec_command(command, command_output))) {
-		bool			is_pubkey = false;
-		while (command_output.peek() != -1) {
-			std::string		line;
-			std::getline(command_output, line);
-			if (line.substr(0, 4) == "pub:") {
-				is_pubkey = true;
-			} else if (line.substr(0, 4) == "sub:") {
-				is_pubkey = false;
-			} else if (is_pubkey && line.substr(0, 4) == "fpr:") {
-				// fpr:::::::::7A399B2DB06D039020CD1CE1D0F3702D61489532:
-				// want the 9th column (counting from 0)
-				fingerprints.push_back(gpg_nth_column(line, 9));
-			}
-		}
-	}
-	
-	return fingerprints;
+    if (!successful_exit(exec_command(command, command_output))) {
+        return {};
+    }
+
+    // Match primary certificate fingerprints, not indented subkeys.
+    static const std::regex primary_fingerprint(
+        R"(^ ?- ([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\s*$)"
+    );
+
+    std::string line;
+    std::smatch match;
+
+    while (std::getline(command_output, line)) {
+        if (std::regex_match(line, match, primary_fingerprint)) {
+            fingerprints.push_back(match[1].str());
+        }
+    }
+
+    return fingerprints;
 }
 
 std::vector<std::string> gpg_list_secret_keys ()
@@ -130,28 +140,31 @@ std::vector<std::string> gpg_list_secret_keys ()
 	// gpg --batch --with-colons --list-secret-keys --fingerprint
 	std::vector<std::string>	command;
 	command.push_back(gpg_get_executable());
-	command.push_back("--batch");
-	command.push_back("--with-colons");
-	command.push_back("--list-secret-keys");
-	command.push_back("--fingerprint");
+	command.push_back("key");
+	command.push_back("list");
 	std::stringstream		command_output;
 	if (!successful_exit(exec_command(command, command_output))) {
-		throw Gpg_error("gpg --list-secret-keys failed");
+		throw Gpg_error("sq key list failed");
 	}
 
 	std::vector<std::string>	secret_keys;
 
-	while (command_output.peek() != -1) {
-		std::string		line;
-		std::getline(command_output, line);
-		if (line.substr(0, 4) == "fpr:") {
-			// fpr:::::::::7A399B2DB06D039020CD1CE1D0F3702D61489532:
-			// want the 9th column (counting from 0)
-			secret_keys.push_back(gpg_nth_column(line, 9));
-		}
-	}
-	
-	return secret_keys;
+    // Primary keys have zero or one leading space in your output.
+    // Subkeys have deeper indentation and therefore do not match.
+    static const std::regex primary_fingerprint(
+        R"(^ ?- ([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\s*$)"
+    );
+
+    std::string line;
+    std::smatch match;
+
+    while (std::getline(command_output, line)) {
+        if (std::regex_match(line, match, primary_fingerprint)) {
+            secret_keys.push_back(match[1].str());
+        }
+    }
+
+    return secret_keys;
 }
 
 void gpg_encrypt_to_file (const std::string& filename, const std::string& recipient_fingerprint, bool key_is_trusted, const char* p, size_t len)
@@ -159,16 +172,18 @@ void gpg_encrypt_to_file (const std::string& filename, const std::string& recipi
 	// gpg --batch -o FILENAME -r RECIPIENT -e
 	std::vector<std::string>	command;
 	command.push_back(gpg_get_executable());
+	command.push_back("encrypt");
 	command.push_back("--batch");
-	if (key_is_trusted) {
-		command.push_back("--trust-model");
-		command.push_back("always");
-	}
-	command.push_back("-o");
+	command.push_back("--binary");
+	command.push_back("--without-signature");
+	command.push_back("--for");
+	command.push_back(recipient_fingerprint);
+	command.push_back("--output");
 	command.push_back(filename);
-	command.push_back("-r");
-	command.push_back("0x" + recipient_fingerprint);
-	command.push_back("-e");
+	// if (key_is_trusted) {
+	// 	command.push_back("--trust-model");
+	// 	command.push_back("always");
+	// }
 	if (!successful_exit(exec_command_with_input(command, p, len))) {
 		throw Gpg_error("Failed to encrypt");
 	}
@@ -179,8 +194,7 @@ void gpg_decrypt_from_file (const std::string& filename, std::ostream& output)
 	// gpg -q -d FILENAME
 	std::vector<std::string>	command;
 	command.push_back(gpg_get_executable());
-	command.push_back("-q");
-	command.push_back("-d");
+	command.push_back("decrypt");
 	command.push_back(filename);
 	if (!successful_exit(exec_command(command, output))) {
 		throw Gpg_error("Failed to decrypt");
